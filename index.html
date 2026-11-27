@@ -205,6 +205,10 @@ select {
   .stage { padding-block: 10px; }
   .fine { display: none; }
 }
+@media (max-width: 430px) {
+  .primary { flex-basis: 100%; }
+  .bar .ghost { flex: 1 1 auto; }
+}
 @media (prefers-reduced-motion: reduce) {
   .chip[data-state="listening"] .dot { animation: none; }
 }
@@ -236,6 +240,7 @@ select {
     <button class="primary" id="startBtn" type="button" data-state="idle">Dinlemeyi başlat</button>
     <button class="ghost" id="fontDown" type="button" aria-label="Yazıyı küçült">A−</button>
     <button class="ghost" id="fontUp" type="button" aria-label="Yazıyı büyüt">A+</button>
+    <button class="ghost" id="speakBtn" type="button" aria-pressed="true">Ses açık</button>
     <button class="ghost" id="settingsBtn" type="button" aria-haspopup="dialog">Ayarlar</button>
     <p class="fine" id="fine"></p>
   </footer>
@@ -278,9 +283,10 @@ select {
       <div class="row">
         <label class="check"><input id="showSrc" type="checkbox" checked>Orijinal cümleyi göster</label>
         <label class="check"><input id="showTone" type="checkbox" checked>Ton etiketini göster</label>
-        <label class="check"><input id="speakOn" type="checkbox">Türkçeyi sesli oku (deneysel)</label>
+        <label class="check"><input id="phones" type="checkbox">Kulaklık kullanıyorum</label>
       </div>
-      <p>Sesli okumayı kulaklıkla kullan. Hoparlörden okursa telefon kendi sesini de duyar ve çeviri karışır. Okuma hızı ve perdesi tahmin edilen tona göre değişir.</p>
+      <p>Türkçe sesli okuma alttaki Ses düğmesiyle açılıp kapanır. Okuma hızı ve perdesi tahmin edilen tona göre değişir.</p>
+      <p>Kulaklık yokken telefon kendi sesini duymasın diye okurken dinlemeye ara verir; o sırada televizyonda söylenenler kaçar. Kulaklık takıp bu kutuyu işaretlersen okurken de dinlemeye devam eder.</p>
       <div class="row" style="margin-top:10px">
         <button class="ghost" id="clearBtn" type="button">Altyazıları temizle</button>
       </div>
@@ -300,7 +306,7 @@ select {
     sheet: $("sheet"), sheetClose: $("sheetClose"),
     keyInput: $("keyInput"), keySave: $("keySave"), keyClear: $("keyClear"), keyState: $("keyState"),
     model: $("modelSel"), lang: $("srcLang"),
-    showSrc: $("showSrc"), showTone: $("showTone"), speakOn: $("speakOn"), clear: $("clearBtn"),
+    showSrc: $("showSrc"), showTone: $("showTone"), speakBtn: $("speakBtn"), phones: $("phones"), clear: $("clearBtn"),
   };
 
   // [kod, Türkçe ad, istemdeki İngilizce ad, ses tanıma dil etiketi]
@@ -343,7 +349,10 @@ select {
   if (!LANGS.some((l) => l[0] === lang)) lang = "en";
   let sizeIx = Number(store.get("size", 2));
   if (!Number.isInteger(sizeIx) || sizeIx < 0 || sizeIx >= SIZES.length) sizeIx = 2;
-  let speakOn = store.get("speak", "0") === "1";
+  let speakOn = !!synth && store.get("speak", "1") === "1";
+  let headphones = store.get("phones", "0") === "1";
+  let speaking = false, muteUntil = 0, speakGuard = 0;
+  const MUTED_TEXT = "okurken dinlemeye ara verildi";
 
   let lines = [], queue = [], inFlight = false, failStreak = 0, nextId = 1, gapTimer = 0;
   let translateOff = false, paused = false;
@@ -509,7 +518,7 @@ select {
         renderLine(l);
       });
       failStreak = 0;
-      if (last) speak(last);
+      if (last) speak(batch.filter((l) => l.status === "done").map((l) => l.tr).join(" "), last.tone);
     }).catch((e) => {
       batch.forEach((l) => { l.status = "failed"; renderLine(l); });
       const status = e && e.status, code = e && e.code;
@@ -548,18 +557,33 @@ select {
   }
 
   // ---------- sesli okuma ----------
-  function speak(line) {
-    if (!speakOn || !synth) return;
+  function speakDone() {
+    speaking = false;
+    clearTimeout(speakGuard); speakGuard = 0;
+    muteUntil = Date.now() + 600;   // hoparlördeki sesin kuyruğu da duyulmasın
+    if (els.partial.textContent === MUTED_TEXT) els.partial.textContent = "";
+  }
+  function speak(text, tone) {
+    if (!speakOn || !synth || !text) return;
     try {
-      synth.cancel();
-      const u = new SpeechSynthesisUtterance(line.tr);
+      // Sırada bekleyen varsa geride kalmamak için hepsini bırak, en yenisini oku.
+      if (synth.pending) synth.cancel();
+      const u = new SpeechSynthesisUtterance(text);
       u.lang = "tr-TR";
       const v = synth.getVoices().find((x) => /^tr([-_]|$)/i.test(x.lang));
       if (v) u.voice = v;
-      const [rate, pitch] = VOICE[line.tone] || VOICE.notr;
+      const [rate, pitch] = VOICE[tone] || VOICE.notr;
       u.rate = rate; u.pitch = pitch;
+      u.onend = u.onerror = () => { if (!synth.speaking && !synth.pending) speakDone(); };
+      speaking = true;
+      // Bitiş olayı hiç gelmezse dinleme sonsuza dek kapalı kalmasın.
+      clearTimeout(speakGuard);
+      speakGuard = setTimeout(speakDone, 2500 + text.length * 110);
       synth.speak(u);
-    } catch { /* okuma yoksa altyazı yeter */ }
+    } catch { speakDone(); }
+  }
+  function intakeMuted() {
+    return speakOn && !headphones && (speaking || Date.now() < muteUntil);
   }
   function primeSpeech() {
     // iOS, ilk okumanın bir dokunuştan gelmesini ister.
@@ -574,6 +598,17 @@ select {
     return s;
   }
   function onRecResult(ev) {
+    if (intakeMuted()) {
+      // Telefon kendi Türkçe sesini duyuyor olabilir: bu sırada gelen her şeyi işlenmiş say.
+      for (let i = 0; i < ev.results.length; i++) {
+        const r = ev.results[i];
+        used[i] = ((r[0] && r[0].transcript) || "").length;
+        if (r.isFinal) finalDone[i] = true;
+      }
+      clearTimeout(stableTimer); stableTimer = 0; commitPending = null;
+      els.partial.textContent = MUTED_TEXT;
+      return;
+    }
     let pending = "";
     const marks = [];
     for (let i = 0; i < ev.results.length; i++) {
@@ -718,6 +753,10 @@ select {
       + " Ton, sesin kendisinden değil sözlerden tahmin edilir.";
     els.keyState.textContent = apiKey ? "Kayıtlı anahtar: …" + apiKey.slice(-4) : "Kayıtlı anahtar yok.";
     els.keyClear.disabled = !apiKey;
+    els.speakBtn.disabled = !synth;
+    els.speakBtn.textContent = !synth ? "Ses yok" : speakOn ? "Ses açık" : "Ses kapalı";
+    els.speakBtn.setAttribute("aria-pressed", String(speakOn));
+    els.speakBtn.style.color = speakOn ? "var(--sub)" : "";
     drawChip();
   }
   function showNotice(text, btnLabel, onClick) {
@@ -777,12 +816,15 @@ select {
   }
   bindToggle(els.showSrc, "showSrc", "hide-src");
   bindToggle(els.showTone, "showTone", "hide-tone");
-  els.speakOn.checked = speakOn;
-  els.speakOn.disabled = !synth;
-  els.speakOn.addEventListener("change", () => {
-    speakOn = els.speakOn.checked; store.set("speak", speakOn ? "1" : "0");
-    if (speakOn) primeSpeech(); else { try { synth?.cancel(); } catch { /* yok say */ } }
+  els.speakBtn.addEventListener("click", () => {
+    if (!synth) return;
+    speakOn = !speakOn; store.set("speak", speakOn ? "1" : "0");
+    if (speakOn) primeSpeech();
+    else { try { synth.cancel(); } catch { /* yok say */ } speakDone(); muteUntil = 0; }
+    drawControls();
   });
+  els.phones.checked = headphones;
+  els.phones.addEventListener("change", () => { headphones = els.phones.checked; store.set("phones", headphones ? "1" : "0"); });
 
   // ---------- açılış ----------
   showExamples();
